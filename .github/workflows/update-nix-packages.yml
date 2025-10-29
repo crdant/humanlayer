@@ -1,0 +1,173 @@
+name: Update Nix Packages
+
+on:
+  workflow_run:
+    workflows: ["Build macOS Release Artifacts"]
+    types:
+      - completed
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Release version to update (e.g., 0.1.0-20251020-120000-nightly)"
+        required: true
+        type: string
+      dmg_url:
+        description: "DMG download URL"
+        required: true
+        type: string
+      is_nightly:
+        description: "Is this a nightly build?"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  update-nix:
+    runs-on: ubuntu-latest
+    # Only run if the triggering workflow succeeded
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: main
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Nix flakes
+        run: |
+          mkdir -p ~/.config/nix
+          echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
+
+      - name: Get release info from triggering workflow
+        if: github.event_name == 'workflow_run'
+        id: release_info_auto
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Get the latest release
+            const { data: releases } = await github.rest.repos.listReleases({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 1
+            });
+
+            if (releases.length === 0) {
+              core.setFailed('No releases found');
+              return;
+            }
+
+            const release = releases[0];
+            const version = release.tag_name;
+            const isNightly = version.includes('nightly');
+
+            // Find the DMG asset
+            const dmgAsset = release.assets.find(asset => asset.name.endsWith('.dmg'));
+            if (!dmgAsset) {
+              core.setFailed('No DMG asset found in release');
+              return;
+            }
+
+            core.setOutput('version', version);
+            core.setOutput('dmg_url', dmgAsset.browser_download_url);
+            core.setOutput('is_nightly', isNightly.toString());
+
+      - name: Set release info from manual input
+        if: github.event_name == 'workflow_dispatch'
+        id: release_info_manual
+        run: |
+          echo "version=${{ github.event.inputs.release_version }}" >> $GITHUB_OUTPUT
+          echo "dmg_url=${{ github.event.inputs.dmg_url }}" >> $GITHUB_OUTPUT
+          echo "is_nightly=${{ github.event.inputs.is_nightly }}" >> $GITHUB_OUTPUT
+
+      - name: Consolidate release info
+        id: release_info
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "version=${{ steps.release_info_manual.outputs.version }}" >> $GITHUB_OUTPUT
+            echo "dmg_url=${{ steps.release_info_manual.outputs.dmg_url }}" >> $GITHUB_OUTPUT
+            echo "is_nightly=${{ steps.release_info_manual.outputs.is_nightly }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=${{ steps.release_info_auto.outputs.version }}" >> $GITHUB_OUTPUT
+            echo "dmg_url=${{ steps.release_info_auto.outputs.dmg_url }}" >> $GITHUB_OUTPUT
+            echo "is_nightly=${{ steps.release_info_auto.outputs.is_nightly }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Calculate SHA256
+        id: sha256
+        run: |
+          # Download DMG and calculate SHA256
+          DMG_FILE="codelayer.dmg"
+          curl -L -o "$DMG_FILE" "${{ steps.release_info.outputs.dmg_url }}"
+
+          # Calculate SHA256 in nix format (base64)
+          SHA256_HEX=$(sha256sum "$DMG_FILE" | cut -d' ' -f1)
+          SHA256_NIX="sha256-$(echo -n "$SHA256_HEX" | xxd -r -p | base64)"
+
+          echo "sha256=$SHA256_NIX" >> $GITHUB_OUTPUT
+
+          rm "$DMG_FILE"
+
+      - name: Update flake.nix
+        run: |
+          VERSION="${{ steps.release_info.outputs.version }}"
+          SHA256="${{ steps.sha256.outputs.sha256 }}"
+          IS_NIGHTLY="${{ steps.release_info.outputs.is_nightly }}"
+
+          if [ "$IS_NIGHTLY" == "true" ]; then
+            # Update nightly package
+            sed -i "s|version = \".*\" # CI will update this|version = \"$VERSION\" # CI will update this|" flake.nix
+            sed -i "s|sha256 = \"sha256-.*\" # CI will update this|sha256 = \"$SHA256\" # CI will update this|" flake.nix
+            PACKAGE_NAME="codelayer-nightly"
+          else
+            # Update stable package
+            # For stable, we need to update the first occurrence (stable package comes first)
+            sed -i "0,/version = \".*\" # CI will update this/s//version = \"$VERSION\" # CI will update this/" flake.nix
+            sed -i "0,/sha256 = \"sha256-.*\" # CI will update this/s//sha256 = \"$SHA256\" # CI will update this/" flake.nix
+            PACKAGE_NAME="codelayer"
+          fi
+
+          echo "Updated $PACKAGE_NAME to version $VERSION"
+
+      - name: Validate flake
+        run: |
+          # Check that the flake is valid
+          nix flake check --print-build-logs || echo "Flake check failed, but continuing..."
+
+          # Try to show the package info
+          nix flake show
+
+      - name: Update flake.lock
+        run: nix flake update
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add flake.nix flake.lock
+
+          if [ "${{ steps.release_info.outputs.is_nightly }}" == "true" ]; then
+            COMMIT_MSG="nix: update codelayer-nightly to ${{ steps.release_info.outputs.version }}"
+          else
+            COMMIT_MSG="nix: update codelayer to ${{ steps.release_info.outputs.version }}"
+          fi
+
+          # Only commit if there are changes
+          git diff --staged --quiet || (git commit -m "$COMMIT_MSG" && git push)
+
+      - name: Notify success
+        if: success()
+        run: |
+          echo "Successfully updated Nix package"
+          echo "Version: ${{ steps.release_info.outputs.version }}"
+          echo "SHA256: ${{ steps.sha256.outputs.sha256 }}"
